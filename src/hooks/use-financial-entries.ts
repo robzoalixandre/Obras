@@ -16,7 +16,7 @@ export interface FinancialEntry {
   forma_pagamento: PaymentMethod;
   documento_url: string | null;
   criado_em: string;
-  ignorar_soma: boolean; // Adicionado
+  ignorar_soma: boolean;
   // Joined data (for display)
   categorias_despesa: ExpenseCategory;
   profiles: { first_name: string | null, last_name: string | null, email: string | null };
@@ -42,7 +42,7 @@ const fetchFinancialEntries = async ({ obraId, startDate, endDate, categoryId, p
     .select(`
       *,
       categorias_despesa (id, nome),
-      profiles!user_id (first_name, last_name, email)
+      profiles:user_id (first_name, last_name, email)
     `)
     .eq('obra_id', obraId)
     .order('data_gasto', { ascending: false });
@@ -53,18 +53,16 @@ const fetchFinancialEntries = async ({ obraId, startDate, endDate, categoryId, p
   if (paymentMethod) query = query.eq('forma_pagamento', paymentMethod);
 
   const { data: entriesData, error: entriesError } = await query;
-  if (entriesError) throw new Error(entriesError.message);
+  if (entriesError) {
+    console.error("Erro ao buscar lançamentos:", entriesError);
+    throw new Error(entriesError.message);
+  }
 
-  const entries = entriesData.map(entry => {
-    const profileData = (entry as any).profiles || {};
+  const entries = (entriesData || []).map(entry => {
     return {
       ...entry,
-      profiles: {
-        first_name: profileData.first_name,
-        last_name: profileData.last_name,
-        email: profileData.email,
-      }
-    }
+      profiles: entry.profiles || { first_name: null, last_name: null, email: null }
+    };
   }) as FinancialEntry[];
 
   let kmCost = 1.50;
@@ -100,7 +98,7 @@ export const useCreateFinancialEntry = () => {
       const { error } = await supabase.from('lancamentos_financeiros').insert({ ...newEntry, user_id: user?.id });
       if (error) throw new Error(error.message);
     },
-    onSuccess: (_, vars) => {
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['financialEntries'] });
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     },
@@ -150,23 +148,16 @@ export const useBulkUpdateCategory = () => {
   const queryClient = useQueryClient();
   return useMutation<void, Error, { ids: string[], categoria_id: string }>({
     mutationFn: async ({ ids, categoria_id }) => {
-      console.log("Bulk update category - IDs:", ids, "Category ID:", categoria_id);
       const { data, error } = await supabase
         .from('lancamentos_financeiros')
         .update({ categoria_id })
         .in('id', ids)
         .select();
 
-      if (error) {
-        console.error("Bulk update error:", error);
-        throw new Error(error.message);
-      }
-
-      console.log("Bulk update result:", data);
+      if (error) throw new Error(error.message);
       return data;
     },
     onSuccess: () => {
-      console.log("Bulk update successful, invalidating queries");
       queryClient.invalidateQueries({ queryKey: ['financialEntries'] });
     },
   });
