@@ -32,67 +32,62 @@ async function getCategoryMap(): Promise<Map<string, string>> {
     .from('categorias_despesa')
     .select('id, nome');
 
-  if (error) throw new Error(`Falha ao buscar categorias: ${error.message}`);
+  if (error) {
+    console.error("[Importer] Erro ao buscar categorias:", error);
+    throw new Error(`Falha ao buscar categorias: ${error.message}`);
+  }
   
   const map = new Map<string, string>();
   data.forEach(cat => map.set(cat.nome, cat.id));
   return map;
 }
 
-function categorizeEntry(description: string, categoryMap: Map<string, string>): { categoryId: string, categoryName: string } {
+function categorizeEntry(description: string, categoryMap: Map<string, string>): string {
   const lowerDesc = description.toLowerCase();
 
   for (const [categoryName, keywords] of Object.entries(CATEGORY_RULES)) {
     if (keywords.some(keyword => lowerDesc.includes(keyword))) {
       const categoryId = categoryMap.get(categoryName);
-      if (categoryId) {
-        return { categoryId, categoryName };
-      }
+      if (categoryId) return categoryId;
     }
   }
 
-  // Busca 'Outros' ou qualquer categoria que pareça um padrão genérico
-  const defaultCategoryName = categoryMap.has('Outros') ? 'Outros' : 'Sem Categoria';
-  const defaultCategoryId = categoryMap.get(defaultCategoryName);
-  return { categoryId: defaultCategoryId || '', categoryName: defaultCategoryName };
+  // Fallback seguro: Procura 'Sem Categoria' ou 'Outros'
+  return categoryMap.get('Sem Categoria') || categoryMap.get('Outros') || Array.from(categoryMap.values())[0] || '';
 }
 
 export async function importFinancialEntries(
   rawEntries: RawCostEntry[], 
   userId: string, 
   obraId: string
-): Promise<{ successCount: number, errorCount: number, newCategories: string[] }> {
-  console.log(`[Importer] Iniciando importação. Linhas brutas: ${rawEntries.length}`);
+): Promise<{ successCount: number, errorCount: number }> {
+  console.log(`[Importer] Iniciando processamento de ${rawEntries.length} linhas...`);
   
   if (!userId || !obraId) throw new Error("Usuário ou Obra não identificados.");
 
   const categoryMap = await getCategoryMap();
+  console.log(`[Importer] ${categoryMap.size} categorias carregadas para mapeamento.`);
   
   let errorCount = 0;
   const entriesToInsert = [];
 
-  for (const entry of rawEntries) {
+  for (const [index, entry] of rawEntries.entries()) {
     try {
       const dataStr = entry.Data?.toString().trim();
       const descStr = entry.Descricao?.toString().trim();
       const valStr = (entry.Pagamentos || entry.Valor || "").toString().trim();
 
-      if (dataStr.toLowerCase().startsWith('total') || descStr.toLowerCase().startsWith('total')) {
-          continue;
-      }
-
-      if (!dataStr || !descStr || !valStr) {
-          errorCount++;
+      if (!dataStr || !descStr || !valStr || dataStr.toLowerCase().startsWith('total')) {
           continue;
       }
 
       const parsedValue = parseCurrencyInput(valStr);
       if (isNaN(parsedValue) || parsedValue <= 0) {
+          console.warn(`[Importer] Linha ${index}: Valor inválido (${valStr})`);
           errorCount++;
           continue;
       }
       
-      // Tratamento de Data flexível
       let dateIso: string;
       const parts = dataStr.split(/[./-]/);
       if (parts.length === 3) {
@@ -102,33 +97,40 @@ export async function importFinancialEntries(
             dateIso = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
           }
       } else {
+          console.warn(`[Importer] Linha ${index}: Data inválida (${dataStr})`);
           errorCount++;
           continue;
       }
 
-      const { categoryId } = categorizeEntry(descStr, categoryMap);
+      const categoryId = categorizeEntry(descStr, categoryMap);
 
       entriesToInsert.push({
         obra_id: obraId,
         user_id: userId,
         data_gasto: dateIso,
-        categoria_id: categoryId || Array.from(categoryMap.values())[0], // Fallback para a primeira categoria se tudo falhar
+        categoria_id: categoryId,
         descricao: descStr,
         valor: parsedValue,
         forma_pagamento: 'Transferência' as PaymentMethod,
       });
       
     } catch (e) {
-      console.error("[Importer] Erro na linha:", entry, e);
+      console.error(`[Importer] Erro na linha ${index}:`, e);
       errorCount++;
     }
   }
 
   if (entriesToInsert.length > 0) {
+    console.log(`[Importer] Inserindo ${entriesToInsert.length} registros no banco...`);
     const { error } = await supabase.from('lancamentos_financeiros').insert(entriesToInsert);
-    if (error) throw new Error(error.message);
-    return { successCount: entriesToInsert.length, errorCount, newCategories: [] };
+    if (error) {
+        console.error("[Importer] Erro de inserção no Supabase:", error);
+        throw new Error(error.message);
+    }
+    console.log("[Importer] Importação concluída com sucesso!");
+    return { successCount: entriesToInsert.length, errorCount };
   }
 
-  return { successCount: 0, errorCount, newCategories: [] };
+  console.log("[Importer] Nenhum registro válido encontrado para inserção.");
+  return { successCount: 0, errorCount };
 }
