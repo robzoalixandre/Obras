@@ -32,7 +32,7 @@ const PasteImportDialog = ({ trigger, selectedObraId, selectedObraNome }: PasteI
 
   const handleImport = async () => {
     if (!csvContent.trim() || !user) {
-      showError("Cole o conteúdo do CSV e verifique sua conexão.");
+      showError("Cole o conteúdo e verifique sua conexão.");
       return;
     }
 
@@ -44,17 +44,15 @@ const PasteImportDialog = ({ trigger, selectedObraId, selectedObraNome }: PasteI
     setIsLoading(true);
     setImportResult(null);
 
-    // 1. Detectar delimitador: prioriza tab (\t) para Excel, depois ponto e vírgula (;) e por último vírgula (,)
-    let delimiter = ","; // Default
+    // Detectar delimitador
+    let delimiter = ",";
     if (csvContent.includes('\t')) delimiter = '\t';
     else if (csvContent.includes(';')) delimiter = ';';
     
-    console.log(`[PasteImport] Delimitador detectado: ${delimiter === '\t' ? 'Tab' : delimiter}`);
-
     Papa.parse(csvContent, {
       delimiter: delimiter,
       header: false,
-      skipEmptyLines: true,
+      skipEmptyLines: 'greedy',
       complete: async (results) => {
         const rows = results.data as string[][];
         if (rows.length === 0) {
@@ -66,14 +64,12 @@ const PasteImportDialog = ({ trigger, selectedObraId, selectedObraNome }: PasteI
         let headerRowIndex = -1;
         let colMap = { date: -1, desc: -1, amount: -1 };
         
-        // 2. Tentar identificar o cabeçalho nas primeiras 5 linhas
-        for (let i = 0; i < Math.min(rows.length, 5); i++) {
+        // 1. Tentar identificar o cabeçalho explicitamente
+        for (let i = 0; i < Math.min(rows.length, 3); i++) {
           const row = rows[i].map(normalizeText);
-          
-          // Tentativas de mapeamento de colunas
           const dateIdx = row.findIndex(c => c.includes('data'));
-          const descIdx = row.findIndex(c => c.includes('descricao') || c.includes('historico'));
-          const amountIdx = row.findIndex(c => c.includes('valor') || c.includes('pagamento') || c.includes('saida') || c.includes('custo'));
+          const descIdx = row.findIndex(c => c.includes('descricao') || c.includes('historico') || c.includes('detalhe'));
+          const amountIdx = row.findIndex(c => c.includes('valor') || c.includes('pagamento') || c.includes('saida'));
 
           if (dateIdx !== -1 && (descIdx !== -1 || amountIdx !== -1)) {
             headerRowIndex = i;
@@ -82,32 +78,51 @@ const PasteImportDialog = ({ trigger, selectedObraId, selectedObraNome }: PasteI
           }
         }
 
+        // 2. Se não achou cabeçalho, tenta adivinhar pelo conteúdo da primeira linha
         if (headerRowIndex === -1) {
-          showError("Cabeçalho não identificado. Copie as colunas 'Data', 'Descrição' e 'Valor'.");
+          console.log("[PasteImport] Cabeçalho não encontrado. Tentando detecção automática...");
+          const firstRow = rows[0];
+          
+          firstRow.forEach((cell, idx) => {
+            const val = cell?.toString().trim() || "";
+            // Detecta Data (ex: 16/01/2026)
+            if (colMap.date === -1 && /^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}/.test(val)) {
+              colMap.date = idx;
+            } 
+            // Detecta Valor (ex: R$ 6.000,00 ou 1.250,00)
+            else if (colMap.amount === -1 && (val.includes('R$') || /^-?[\d.,]+$/.test(val.replace(/[^\d.,-]/g, '')))) {
+              if (val.length > 0 && !/^\d{1,2}[./-]\d{1,2}/.test(val)) { // Evita confundir data com valor
+                colMap.amount = idx;
+              }
+            }
+          });
+
+          // A coluna que sobrar (ou a do meio) costuma ser a descrição
+          colMap.desc = firstRow.findIndex((_, idx) => idx !== colMap.date && idx !== colMap.amount);
+          
+          if (colMap.date !== -1) {
+            headerRowIndex = -1; // Começa da linha 0
+          }
+        }
+
+        if (colMap.date === -1 || (colMap.amount === -1 && colMap.desc === -1)) {
+          showError("Não foi possível identificar as colunas. Verifique se copiou a Data e o Valor.");
           setIsLoading(false);
           return;
         }
-        
-        console.log("[PasteImport] Mapeamento de colunas:", colMap);
 
         const rawEntries: RawCostEntry[] = [];
-        for (let i = headerRowIndex + 1; i < rows.length; i++) {
+        const startIdx = headerRowIndex + 1;
+        
+        for (let i = startIdx; i < rows.length; i++) {
           const row = rows[i];
           if (row[colMap.date]) {
             rawEntries.push({
               Data: row[colMap.date],
-              Descricao: row[colMap.desc] || 'Sem descrição',
-              Valor: row[colMap.amount],
-              // Se o valor não for encontrado na coluna 'Valor', tentar a coluna 'Pagamentos' se houver
-              Pagamentos: colMap.amount === -1 ? row.find((_, idx) => normalizeText(rows[headerRowIndex][idx]).includes('pagamento')) : undefined,
+              Descricao: row[colMap.desc] || 'Lançamento importado',
+              Valor: row[colMap.amount] || "0",
             });
           }
-        }
-
-        if (rawEntries.length === 0) {
-          showError("Nenhuma transação válida encontrada.");
-          setIsLoading(false);
-          return;
         }
 
         try {
@@ -117,18 +132,22 @@ const PasteImportDialog = ({ trigger, selectedObraId, selectedObraNome }: PasteI
             errorCount: result.errorCount, 
             totalCount: rawEntries.length 
           });
-          showSuccess(`${result.successCount} lançamentos importados com sucesso.`);
           
-          queryClient.invalidateQueries({ queryKey: ['financialEntries'] });
-          queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
+          if (result.successCount > 0) {
+            showSuccess(`${result.successCount} lançamentos importados!`);
+            queryClient.invalidateQueries({ queryKey: ['financialEntries'] });
+            queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
+          } else {
+            showError("Nenhum registro novo inserido. Verifique os dados.");
+          }
         } catch (error) {
-          showError(`Erro: ${error instanceof Error ? error.message : "Erro desconhecido"}`);
+          showError(`Erro: ${error instanceof Error ? error.message : "Falha na gravação"}`);
         } finally {
           setIsLoading(false);
         }
       },
       error: (error) => {
-        showError(`Erro no processamento: ${error.message}`);
+        showError("Erro ao processar texto colado.");
         setIsLoading(false);
       }
     });
@@ -140,51 +159,55 @@ const PasteImportDialog = ({ trigger, selectedObraId, selectedObraNome }: PasteI
       <DialogContent className="sm:max-w-[600px]">
         <DialogHeader>
           <DialogTitle>Importar para: {selectedObraNome || "Selecione uma Obra"}</DialogTitle>
+          <DialogDescription>
+            Copie os dados do seu Excel e cole abaixo. O sistema identificará automaticamente a Data, Descrição e Valor.
+          </DialogDescription>
         </DialogHeader>
         
         <div className="space-y-4 py-4">
-          <Alert variant="default">
-            <AlertTriangle className="h-4 w-4" />
-            <AlertTitle>Importante</AlertTitle>
-            <AlertDescription>
-              Os dados serão inseridos na obra **{selectedObraNome}**. 
-              Copie do Excel incluindo a linha de cabeçalho (Data, Descrição, Valor).
-            </AlertDescription>
-          </Alert>
-
           <div className="space-y-2">
             <Label htmlFor="csv-paste">Cole os dados aqui:</Label>
             <Textarea 
               id="csv-paste"
-              rows={8}
-              placeholder="Data	Descrição	Valor..."
+              rows={10}
+              placeholder="Exemplo:&#10;16/01/2026	Mão de Obra	R$ 6.000,00&#10;16/01/2026	Argamassa	R$ 76,42"
               value={csvContent}
               onChange={(e) => {
                 setCsvContent(e.target.value);
                 setImportResult(null);
               }}
               disabled={isLoading}
+              className="font-mono text-xs"
             />
           </div>
 
           {importResult && (
             <Alert className={importResult.successCount > 0 ? "border-green-500" : "border-destructive"}>
-              <AlertTitle className="flex items-center">
+              <AlertTitle className="flex items-center text-sm font-bold">
                 {importResult.successCount > 0 ? <CheckCircle className="h-4 w-4 mr-2 text-green-500" /> : <AlertTriangle className="h-4 w-4 mr-2 text-destructive" />}
-                Resultado
+                Resultado da Importação
               </AlertTitle>
-              <AlertDescription>
-                Processados: {importResult.totalCount} | Sucesso: {importResult.successCount} | Falhas: {importResult.errorCount}
+              <AlertDescription className="text-xs">
+                Total de linhas: {importResult.totalCount} | Sucesso: {importResult.successCount} | Falhas: {importResult.errorCount}
               </AlertDescription>
             </Alert>
           )}
         </div>
 
         <DialogFooter>
-          <Button variant="secondary" onClick={() => setOpen(false)}>Fechar</Button>
-          <Button onClick={handleImport} disabled={isLoading || !csvContent}>
-            {isLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Clipboard className="mr-2 h-4 w-4" />}
-            {isLoading ? "Importando..." : "Processar e Salvar"}
+          <Button variant="secondary" onClick={() => setOpen(false)} disabled={isLoading}>Fechar</Button>
+          <Button onClick={handleImport} disabled={isLoading || !csvContent.trim()}>
+            {isLoading ? (
+              <>
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                Processando...
+              </>
+            ) : (
+              <>
+                <Clipboard className="mr-2 h-4 w-4" />
+                Processar e Salvar
+              </>
+            )}
           </Button>
         </DialogFooter>
       </DialogContent>
