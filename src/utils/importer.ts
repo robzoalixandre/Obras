@@ -51,7 +51,8 @@ function categorizeEntry(description: string, categoryMap: Map<string, string>):
     }
   }
 
-  const defaultCategoryName = 'Outros';
+  // Busca 'Outros' ou qualquer categoria que pareça um padrão genérico
+  const defaultCategoryName = categoryMap.has('Outros') ? 'Outros' : 'Sem Categoria';
   const defaultCategoryId = categoryMap.get(defaultCategoryName);
   return { categoryId: defaultCategoryId || '', categoryName: defaultCategoryName };
 }
@@ -67,16 +68,6 @@ export async function importFinancialEntries(
 
   const categoryMap = await getCategoryMap();
   
-  // Garante categoria 'Outros'
-  if (!categoryMap.has('Outros')) {
-    const { data, error } = await supabase
-      .from('categorias_despesa')
-      .insert({ nome: 'Outros', descricao: 'Lançamentos gerais.', user_id: userId })
-      .select('id, nome')
-      .single();
-    if (!error) categoryMap.set(data.nome, data.id);
-  }
-
   let errorCount = 0;
   const entriesToInsert = [];
 
@@ -86,9 +77,7 @@ export async function importFinancialEntries(
       const descStr = entry.Descricao?.toString().trim();
       const valStr = (entry.Pagamentos || entry.Valor || "").toString().trim();
 
-      // REGRA: Ignorar linhas de totalização do Excel
       if (dataStr.toLowerCase().startsWith('total') || descStr.toLowerCase().startsWith('total')) {
-          console.log("[Importer] Linha de total ignorada:", entry);
           continue;
       }
 
@@ -103,9 +92,9 @@ export async function importFinancialEntries(
           continue;
       }
       
-      // Tratamento de Data (DD/MM/YYYY)
+      // Tratamento de Data flexível
       let dateIso: string;
-      const parts = dataStr.split(/[/-]/);
+      const parts = dataStr.split(/[./-]/);
       if (parts.length === 3) {
           if (parts[0].length === 4) { // YYYY-MM-DD
             dateIso = `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
@@ -123,7 +112,7 @@ export async function importFinancialEntries(
         obra_id: obraId,
         user_id: userId,
         data_gasto: dateIso,
-        categoria_id: categoryId || categoryMap.get('Outros'),
+        categoria_id: categoryId || Array.from(categoryMap.values())[0], // Fallback para a primeira categoria se tudo falhar
         descricao: descStr,
         valor: parsedValue,
         forma_pagamento: 'Transferência' as PaymentMethod,
